@@ -37,6 +37,8 @@
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Types.h"
 #include "triton/Dialect/TritonGPU/Transforms/PipeliningUtility.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/iterator_range.h"
 #include "llvm/Support/Casting.h"
 
@@ -63,12 +65,94 @@ ttg::MemDescType getPlainMemDesc(RankedTensorType ty) {
                                true);
 }
 
-struct TleArgConversion : public OpRewritePattern<tle::DSLRegionOp> {
-  using OpRewritePattern::OpRewritePattern;
+// Borrow the slot only when the raw call can treat it as a private copy.
+Value getExclusiveInputBufferSlot(tle::DSLRegionOp raw, Value operand) {
+  auto load = operand.getDefiningOp<ttg::LocalLoadOp>();
+  // Other users keep the tensor snapshot. Repeated arguments in one call
+  // must still have independent storage.
+  if (!load || load->getBlock() != raw->getBlock() ||
+      llvm::count(raw.getOperands(), operand) != 1 || !load.getToken() ||
+      !load.getToken().getDefiningOp<ttg::AsyncWaitOp>())
+    return {};
 
-  TleArgConversion(MLIRContext *context);
+  auto slot = load.getSrc().getDefiningOp<ttg::MemDescIndexOp>();
+  if (!slot || slot.getType() != getPlainMemDesc(load.getType()))
+    return {};
+  auto ring = slot.getSrc().getDefiningOp<ttg::LocalAllocOp>();
+  if (!ring || !ring->hasAttr(triton::kPipelineLoadBufferAttrName))
+    return {};
+
+  // The slot must remain valid and unchanged from local_load until raw.
+  // For nested accesses, compare the enclosing op in their common block.
+  auto isBetweenLoadAndRaw = [&](Operation *access) {
+    Operation *top = raw->getBlock()->findAncestorOpInBlock(*access);
+    return top && load->isBeforeInBlock(top) && top->isBeforeInBlock(raw);
+  };
+
+  // A different index can designate the same slot on another iteration.
+  // Reject unknown aliases and any other reader, even via another view.
+  for (Operation *user : ring->getUsers()) {
+    if (isa<ttg::LocalDeallocOp>(user)) {
+      if (isBetweenLoadAndRaw(user))
+        return {};
+      continue;
+    }
+    auto view = dyn_cast<ttg::MemDescIndexOp>(user);
+    if (!view)
+      return {};
+    for (Operation *access : view->getUsers()) {
+      if (access == load)
+        continue;
+      auto copy = dyn_cast<ttg::AsyncCopyGlobalToLocalOp>(access);
+      if (!copy || copy.getResult() != view.getResult() ||
+          isBetweenLoadAndRaw(copy))
+        return {};
+    }
+  }
+  return slot.getResult();
+}
+
+struct SlotReuse {
+  Value slot;
+  Operation *owner;
+};
+
+using SlotReuseMap = DenseMap<Value, SlotReuse>;
+
+bool isFragment(ArrayAttr infos, unsigned i) {
+  return infos && cast<StringAttr>(infos[i]).getValue() == "tensor_fragment";
+}
+
+SlotReuseMap analyzeSlotReuse(ModuleOp module) {
+  SlotReuseMap reuses;
+  // All candidates for a local_load are in its block. Visit them in order
+  // before rewriting changes the slot's users, keeping the last legal call.
+  module.walk([&](tle::DSLRegionOp raw) {
+    if (raw.getHint() != "pipeline")
+      return;
+    if (ttg::TritonGPUDialect::getNumCTAs(raw->getParentOfType<ModuleOp>()) !=
+        1)
+      return;
+    auto infos = raw->getAttrOfType<ArrayAttr>("tle_raw.arg_info_list");
+    for (auto [i, operand] : llvm::enumerate(raw.getOperands())) {
+      if (isFragment(infos, i) || !isa<RankedTensorType>(operand.getType()))
+        continue;
+      if (Value slot = getExclusiveInputBufferSlot(raw, operand))
+        reuses[operand] = {slot, raw.getOperation()};
+    }
+  });
+  return reuses;
+}
+
+struct TleArgConversion : public OpRewritePattern<tle::DSLRegionOp> {
+  TleArgConversion(MLIRContext *context, const SlotReuseMap &slotReuseMap)
+      : OpRewritePattern(context), slotReuseMap(slotReuseMap) {}
+
   LogicalResult matchAndRewrite(tle::DSLRegionOp op,
                                 PatternRewriter &rewriter) const override;
+
+private:
+  const SlotReuseMap &slotReuseMap;
 };
 
 struct TleConvertArgToMemDesc
@@ -78,27 +162,32 @@ struct TleConvertArgToMemDesc
 
 } // namespace
 
-TleArgConversion::TleArgConversion(MLIRContext *context)
-    : OpRewritePattern(context) {}
-
 LogicalResult
 TleArgConversion::matchAndRewrite(tle::DSLRegionOp op,
                                   PatternRewriter &rewriter) const {
   auto infos = op->getAttrOfType<ArrayAttr>("tle_raw.arg_info_list");
-  auto isFragment = [&](unsigned i) {
-    return infos && cast<StringAttr>(infos[i]).getValue() == "tensor_fragment";
-  };
   SmallVector<Value> newOperands;
   IRMapping mapper;
   bool hasConversion = false;
   bool needSync = false;
+  bool reusedSlot = false;
   for (auto [i, operand] : llvm::enumerate(op.getOperands())) {
-    if (isFragment(i)) {
+    if (isFragment(infos, i)) {
       newOperands.push_back(operand);
       continue;
     }
     if (RankedTensorType tensorTy =
             dyn_cast<RankedTensorType>(operand.getType())) {
+      hasConversion = true;
+      needSync = true;
+      if (auto it = slotReuseMap.find(operand);
+          it != slotReuseMap.end() && it->second.owner == op.getOperation()) {
+        Value slot = it->second.slot;
+        newOperands.push_back(slot);
+        mapper.map(operand, slot);
+        reusedSlot = true;
+        continue;
+      }
       PatternRewriter::InsertionGuard guard(rewriter);
       rewriter.setInsertionPoint(op);
       ttg::LocalAllocOp allocOp = rewriter.create<ttg::LocalAllocOp>(
@@ -106,11 +195,8 @@ TleArgConversion::matchAndRewrite(tle::DSLRegionOp op,
       rewriter.create<ttg::LocalStoreOp>(op->getLoc(), operand, allocOp);
       rewriter.setInsertionPointAfter(op);
       rewriter.create<ttg::LocalDeallocOp>(op->getLoc(), allocOp);
-
       newOperands.push_back(allocOp);
       mapper.map(operand, allocOp);
-      hasConversion = true;
-      needSync = true;
     } else {
       if (isa<ttg::MemDescType>(operand.getType())) {
         needSync = true;
@@ -125,7 +211,7 @@ TleArgConversion::matchAndRewrite(tle::DSLRegionOp op,
   }
   SmallVector<Type> newRetTys;
   for (auto [i, result] : llvm::enumerate(op.getResults())) {
-    if (isFragment(op.getOutputOperandIndices()[i])) {
+    if (isFragment(infos, op.getOutputOperandIndices()[i])) {
       newRetTys.push_back(result.getType());
       continue;
     }
@@ -189,7 +275,8 @@ TleArgConversion::matchAndRewrite(tle::DSLRegionOp op,
   SmallVector<Value> results;
   for (auto [oldResult, newResult] :
        llvm::zip(op.getResults(), newOp.getResults())) {
-    if (isFragment(op.getOutputOperandIndices()[oldResult.getResultNumber()])) {
+    if (isFragment(infos,
+                   op.getOutputOperandIndices()[oldResult.getResultNumber()])) {
       results.push_back(newResult);
       continue;
     }
@@ -202,13 +289,18 @@ TleArgConversion::matchAndRewrite(tle::DSLRegionOp op,
       results.push_back(newResult);
     }
   }
+  // Outputs alias their input buffers. Take all output snapshots before
+  // allowing any warp to refill a borrowed slot.
+  if (reusedSlot)
+    rewriter.create<ttg::LocalBarrierOp>(op.getLoc());
   rewriter.replaceOp(op, results);
   return success();
 }
 
 void TleConvertArgToMemDesc::runOnOperation() {
+  const SlotReuseMap slotReuseMap = analyzeSlotReuse(getOperation());
   RewritePatternSet patterns(&getContext());
-  patterns.add<TleArgConversion>(patterns.getContext());
+  patterns.add<TleArgConversion>(patterns.getContext(), slotReuseMap);
   walkAndApplyPatterns(getOperation(),
                        FrozenRewritePatternSet(std::move(patterns)));
   if (failed(applyPatternsGreedily(

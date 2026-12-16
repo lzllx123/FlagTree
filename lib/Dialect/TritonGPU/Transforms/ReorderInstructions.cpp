@@ -30,6 +30,7 @@
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/IR/TypeUtilities.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Interfaces/InferTypeOpInterface.h"
 #include "mlir/Pass/Pass.h"
@@ -65,27 +66,39 @@ static bool willIncreaseRegisterPressure(Operation *op) {
   return false;
 }
 
-// Return true if it has side effects that are either unknown or writes.
-static bool hasWriteSideEffect(Operation *op) {
+static bool mayInvalidateLocalLoad(Operation *op) {
   auto effects = getEffectsRecursively(op);
   if (!effects)
-    return false;
-  return llvm::any_of(*effects, [](MemoryEffects::EffectInstance effect) {
-    return !isa<MemoryEffects::Read, MemoryEffects::Allocate,
-                MemoryEffects::Free>(effect.getEffect());
-  });
+    return true;
+  return llvm::any_of(
+      *effects, [](const MemoryEffects::EffectInstance &effect) {
+        if (isa<MemoryEffects::Read, MemoryEffects::Allocate>(
+                effect.getEffect()))
+          return false;
+        // tt.store declares GlobalMemory even for shared pointers, and always
+        // attaches its write effect to the destination OpOperand. Only skip
+        // stores whose destination is explicitly in global address space (1).
+        auto *operand = effect.getEffectValue<OpOperand *>();
+        if (!operand || !isa<triton::StoreOp>(operand->getOwner()))
+          return true;
+        auto ptr = dyn_cast<triton::PointerType>(
+            getElementTypeOrSelf(operand->get().getType()));
+        return !ptr || ptr.getAddressSpace() != 1;
+      });
 }
 
-// Return true if there is a write side effect on any path between start and end
-// ops. This assumes start dominates end.
-static bool crossWriteSideEffectingOp(Operation *start, Operation *end) {
-  auto ancestor = start->getBlock()->findAncestorOpInBlock(*end);
+// Check the interval up to and including the ancestor containing end.
+// The load must dominate end.
+static bool crossesLocalLoadHazard(LocalLoadOp load, Operation *end) {
+  if (!isa<SharedMemorySpaceAttr>(load.getSrc().getType().getMemorySpace()))
+    return true;
+  auto ancestor = load->getBlock()->findAncestorOpInBlock(*end);
   // Couldn't find an ancestor in the same block, conservatively assume true.
   if (!ancestor)
     return true;
-  Operation *nextOp = start->getNextNode();
+  Operation *nextOp = load->getNextNode();
   while (nextOp) {
-    if ((hasWriteSideEffect(nextOp)))
+    if (mayInvalidateLocalLoad(nextOp))
       return true;
     if (nextOp == ancestor)
       return false;
@@ -142,6 +155,12 @@ public:
       if (user_begin->getParentOfType<scf::ForOp>() ==
           op->getParentOfType<scf::ForOp>())
         return;
+      // A load must still see the original contents on every iteration.
+      // Include the destination loop since a later iteration can see writes
+      // that follow the user in the loop body.
+      if (auto load = dyn_cast<LocalLoadOp>(op);
+          load && crossesLocalLoadHazard(load, *user_begin))
+        return;
       opToMove.insert({op, *user_begin});
     });
     for (auto &kv : opToMove)
@@ -190,7 +209,7 @@ public:
       // after the conversion to OpIdx=0.
       if (!dom.dominates(op.getOperation(), AOp.getOperation()))
         return;
-      if (crossWriteSideEffectingOp(op, AOp))
+      if (crossesLocalLoadHazard(op, AOp))
         return;
       moveAfter(op, AOp);
     });
