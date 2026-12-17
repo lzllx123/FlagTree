@@ -142,6 +142,7 @@ jobs:
           backend: ${{ inputs.backend }}
 
       - name: Run FlagMega tests
+        id: tests
         if: ${{ steps.gate.outputs.run == 'true' }}
         env:
           GPU_ENV_VAR: ${{ inputs.gpu-env-var }}
@@ -233,6 +234,26 @@ jobs:
           # Run after the parallel suite and use only the first assigned GPU.
           visible_devices=${!GPU_ENV_VAR:-0}
           env "$GPU_ENV_VAR=${visible_devices%%,*}" TMPDIR="$RUNNER_TEMP" python3 \
-            third_party/flagmega/examples/02-qwen3-1.7b-bf16/benchmark/performance_gate.py \
+            third_party/flagmega/examples/02-qwen3-1.7b/benchmark/performance_gate.py \
             --candidate-revision "$(git rev-parse HEAD)" \
             --candidate-flagmega "$(git -C third_party/flagmega rev-parse HEAD)"
+
+      - name: Gate full-model Llama 3.2 1B decode with random weights
+        if: ${{ !cancelled() && steps.tests.outcome == 'success' && inputs.backend == 'nvidia' &&
+          github.event_name == 'pull_request' && github.base_ref == 'main' }}
+        timeout-minutes: 45
+        env:
+          GPU_ENV_VAR: ${{ inputs.gpu-env-var }}
+          FLAGTREE_TLE: '1'
+          DIST_DEV: '1'
+          OMP_NUM_THREADS: '1'
+          MKL_NUM_THREADS: '1'
+          OPENBLAS_NUM_THREADS: '1'
+        shell: bash
+        run: |
+          source ~/env.sh
+          set -euo pipefail
+          source "$FLAGMEGA_VENV/bin/activate"
+          visible_devices=${!GPU_ENV_VAR:-0}
+          env "$GPU_ENV_VAR=${visible_devices%%,*}" TMPDIR="$RUNNER_TEMP" python3 \
+            third_party/flagmega/examples/01-llama3.2-1b/nvidia-h800-bf16/benchmark/random_weights_gate.py
