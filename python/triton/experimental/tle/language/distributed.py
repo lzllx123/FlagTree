@@ -477,7 +477,6 @@ class device_mesh:
         self._grid_group_axes = None
         self._grid_group_shape = None
 
-
     @staticmethod
     def _parse_level(level_name: str, level_desc: Any) -> tuple[list[int], list[str]]:
         if isinstance(level_desc, int):
@@ -1121,7 +1120,7 @@ def _apply_mesh_cluster_launch(mesh: device_mesh, _semantic: TLESemantic | None)
     existing = tuple(getattr(options, "cluster_dims", (1, 1, 1)))
     if existing != (1, 1, 1) and existing != cluster_dims:
         raise ValueError(f"conflicting cluster_dims: existing={existing}, inferred_from_mesh={cluster_dims}")
-    
+
     from triton import _flagtree_backend
     backend = getattr(_flagtree_backend, "FLAGTREE_BACKEND", "")
     arch = getattr(options, "arch", None)
